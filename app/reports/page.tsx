@@ -333,7 +333,7 @@ export default async function ReportsPage() {
             <div className="space-y-[6px]">
               {dealMix.map(({ type, count, pct }) => {
                 const supported =
-                  type === "flat" || type === "percentage_of_gross";
+                  type === "flat" || type === "percentage_of_gross" || type === "vs" || type === "percentage_of_net";
                 const maxCount = Math.max(...dealMix.map((d) => d.count));
                 const barWidth = maxCount > 0 ? (count / maxCount) * 100 : 0;
                 const friendly: Record<string, string> = {

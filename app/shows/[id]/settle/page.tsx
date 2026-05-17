@@ -23,6 +23,8 @@ import {
 } from "@/components/ui/card";
 import { StatusBadge, DealTypeBadge, PlainBadge } from "@/components/ui/badge";
 import { calculateSettlement } from "@/lib/dealMath";
+import { analyzeDealNotes } from "@/lib/dealAmbiguity";
+import { Info } from "lucide-react";
 import {
   formatMoney,
   formatShowDateFull,
@@ -61,11 +63,13 @@ export default async function SettlePage({
       </div>
     );
   }
-
+  
+  const ambiguityFlags = analyzeDealNotes(deal.dealNotesFreetext);
   const calc = calculateSettlement({
     deal,
     ticketSales,
     expenses,
+    comps: data.comps,
     venueCapacity: data.venue?.capacity ?? undefined,
   });
   const grossSoFar = ticketSales.reduce((sum, t) => sum + t.gross, 0);
@@ -107,26 +111,76 @@ export default async function SettlePage({
         </div>
       </div>
 
-      {/* Disputed callout */}
-      {isDisputed && disputedRecoupValue > 0 && (
-        <div className="mb-8 rounded-lg border border-rose-200/60 bg-rose-50/40 p-5 flex gap-3">
-          <AlertTriangle className="h-4 w-4 text-rose-700 mt-0.5 shrink-0" />
-          <div>
-            <div className="text-[13px] font-semibold text-rose-800">
-              {disputedRecoups.length} recoup{disputedRecoups.length === 1 ? "" : "s"} in dispute · {formatMoney(disputedRecoupValue)} contested
-            </div>
-            <p className="text-[12.5px] text-ink-600 mt-1 leading-relaxed">
-              The artist team has flagged recoup line items. This settlement cannot be finalized until the dispute is resolved.
-            </p>
-          </div>
+      {/* Disputed-but-signed-off warning — surfaces the status bug */}
+  {isDisputed && settlement?.signoffText && (
+    <div className="mb-4 rounded-lg border border-amber-200/60 bg-amber-50/40 p-5 flex gap-3">
+      <AlertTriangle className="h-4 w-4 text-amber-700 mt-0.5 shrink-0" />
+      <div>
+        <div className="text-[13px] font-semibold text-amber-800">
+          Marked as disputed — but artist team already signed off
         </div>
-      )}
+        <p className="text-[12.5px] text-ink-600 mt-1 leading-relaxed">
+          The artist team left a sign-off: <span className="italic font-medium text-ink-700">&ldquo;{settlement.signoffText}&rdquo;</span>. 
+          This settlement may already be resolved. Consider updating the status to finalized.
+        </p>
+      </div>
+    </div>
+  )}
+
+  {/* Disputed callout — only show if no signoff yet */}
+  {isDisputed && !settlement?.signoffText && disputedRecoupValue > 0 && (
+    <div className="mb-8 rounded-lg border border-rose-200/60 bg-rose-50/40 p-5 flex gap-3">
+      <AlertTriangle className="h-4 w-4 text-rose-700 mt-0.5 shrink-0" />
+      <div>
+        <div className="text-[13px] font-semibold text-rose-800">
+          {disputedRecoups.length} recoup{disputedRecoups.length === 1 ? "" : "s"} in dispute · {formatMoney(disputedRecoupValue)} contested
+        </div>
+        <p className="text-[12.5px] text-ink-600 mt-1 leading-relaxed">
+          The artist team has flagged recoup line items. This settlement cannot be finalized until the dispute is resolved.
+        </p>
+      </div>
+    </div>
+  )}
 
       {settlement && (
         <LifecycleBar settlement={settlement} disputedRecoups={disputedRecoups.length} />
       )}
 
       <div className="space-y-6 mt-6">
+        {ambiguityFlags.length > 0 && (
+          <div className="space-y-3 mb-6">
+            {ambiguityFlags.map((flag, i) => (
+              <div
+                key={i}
+                className={`rounded-lg border p-4 flex gap-3 ${
+                  flag.severity === "warning"
+                    ? "border-amber-200/60 bg-amber-50/40"
+                    : "border-blue-200/60 bg-blue-50/40"
+                }`}
+              >
+                {flag.severity === "warning" ? (
+                  <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-amber-700" />
+                ) : (
+                  <Info className="h-4 w-4 mt-0.5 shrink-0 text-blue-700" />
+                )}
+                <div>
+                  <div
+                    className={`text-[13px] font-semibold ${
+                      flag.severity === "warning"
+                        ? "text-amber-800"
+                        : "text-blue-800"
+                    }`}
+                  >
+                    {flag.message}
+                  </div>
+                  <p className="text-[12.5px] text-ink-600 mt-1 leading-relaxed">
+                    {flag.suggestion}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         {!calc.supported ? (
           <UnsupportedDeal
             dealType={calc.dealType}

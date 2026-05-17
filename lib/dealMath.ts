@@ -28,7 +28,7 @@
  * Greenroom's customers default to spreadsheets because of this.
  */
 
-import type { Deal, Expense, TicketSale, Bonus } from "@/db/schema";
+import type { Deal, Expense, TicketSale, Bonus, Comp } from "@/db/schema";
 
 export type SettlementCalculation =
   | {
@@ -55,8 +55,7 @@ interface CalcInput {
   deal: Deal;
   ticketSales: TicketSale[];
   expenses: Expense[];
-  // Capacity is needed to evaluate sellout bonuses. Optional — if omitted,
-  // sellout bonuses are reported as "can't determine".
+  comps?: Comp[];
   venueCapacity?: number;
   ticketsSold?: number;
 }
@@ -74,7 +73,10 @@ export function parseBonuses(deal: Deal): Bonus[] {
 export function calculateSettlement(input: CalcInput): SettlementCalculation {
   const { deal, ticketSales, expenses, venueCapacity, ticketsSold } = input;
 
-  const grossBoxOffice = ticketSales.reduce((sum, t) => sum + t.gross, 0);
+  const compGross = (input.comps ?? [])
+    .filter((c) => c.countsTowardGross)
+    .reduce((sum, c) => sum + c.count * c.faceValue, 0);
+  const grossBoxOffice = ticketSales.reduce((sum, t) => sum + t.gross, 0) + compGross;
   const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
   const netBoxOffice = grossBoxOffice - totalFees;
   const totalExpenses = expenses
@@ -167,7 +169,211 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       bonusesNotTriggered: bonusResult.notTriggered,
     };
   }
+// ---------- percentage of net ----------
+  if (deal.dealType === "percentage_of_net") {
+    if (deal.percentage == null) {
+      return {
+        supported: false,
+        reason: "Percentage-of-net deal is missing a percentage.",
+        dealType: deal.dealType,
+      };
+    }
 
+    const nonHospitalityExpenses = expenses
+      .filter((e) => !e.absorbedByVenue && e.category !== "hospitality")
+      .reduce((sum, e) => sum + e.amount, 0);
+
+    const hospitalityExpenses = expenses
+      .filter((e) => !e.absorbedByVenue && e.category === "hospitality")
+      .reduce((sum, e) => sum + e.amount, 0);
+
+    const cappedNonHospitality =
+      deal.expenseCap != null
+        ? Math.min(nonHospitalityExpenses, deal.expenseCap)
+        : nonHospitalityExpenses;
+
+    const cappedHospitality =
+      deal.hospitalityCap != null
+        ? Math.min(hospitalityExpenses, deal.hospitalityCap)
+        : hospitalityExpenses;
+
+    const totalCappedExpenses = cappedNonHospitality + cappedHospitality;
+    const netAfterExpenses = netBoxOffice - totalCappedExpenses;
+    const payout = netAfterExpenses * deal.percentage;
+
+    const bonusResult = applyBonuses(parseBonuses(deal), {
+      gross: grossBoxOffice,
+      tickets,
+      capacity: venueCapacity,
+    });
+
+    const steps = [
+      {
+        label: "Gross box office",
+        value: grossBoxOffice,
+      },
+      {
+        label: "− Ticket platform fees",
+        value: -totalFees,
+        note: "Deducted from gross before percentage is applied.",
+      },
+      {
+        label: "= Net after fees",
+        value: netBoxOffice,
+      },
+      {
+        label: `− Expenses (non-hospitality)`,
+        value: -cappedNonHospitality,
+        note:
+          deal.expenseCap != null && nonHospitalityExpenses > deal.expenseCap
+            ? `Actual $${nonHospitalityExpenses.toFixed(2)} — capped at $${deal.expenseCap.toFixed(2)}`
+            : `Actual $${nonHospitalityExpenses.toFixed(2)} — within cap`,
+      },
+      {
+        label: `− Hospitality`,
+        value: -cappedHospitality,
+        note:
+          deal.hospitalityCap != null && hospitalityExpenses > deal.hospitalityCap
+            ? `Actual $${hospitalityExpenses.toFixed(2)} — capped at $${deal.hospitalityCap.toFixed(2)}`
+            : `Actual $${hospitalityExpenses.toFixed(2)} — within cap`,
+      },
+      {
+        label: "= Net after expenses",
+        value: netAfterExpenses,
+      },
+      {
+        label: `× ${(deal.percentage * 100).toFixed(0)}% of net`,
+        value: payout,
+      },
+      ...bonusResult.applied.map((b) => ({
+        label: b.label,
+        value: b.amount,
+        note: b.reason,
+      })),
+    ];
+
+    return {
+      supported: true,
+      grossBoxOffice,
+      netBoxOffice,
+      totalExpenses: totalCappedExpenses,
+      totalToArtist: payout + bonusResult.totalApplied,
+      steps,
+      finalFormula: `net $${netAfterExpenses.toFixed(2)} × ${deal.percentage} = $${payout.toFixed(2)}`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+    };
+  }
+
+  // ---------- vs deal ----------
+  if (deal.dealType === "vs") {
+    if (deal.guaranteeAmount == null || deal.percentage == null) {
+      return {
+        supported: false,
+        reason: "Vs deal is missing a guarantee amount or percentage.",
+        dealType: deal.dealType,
+      };
+    }
+
+    const nonHospitalityExpenses = expenses
+      .filter((e) => !e.absorbedByVenue && e.category !== "hospitality")
+      .reduce((sum, e) => sum + e.amount, 0);
+
+    const hospitalityExpenses = expenses
+      .filter((e) => !e.absorbedByVenue && e.category === "hospitality")
+      .reduce((sum, e) => sum + e.amount, 0);
+
+    const cappedNonHospitality =
+      deal.expenseCap != null
+        ? Math.min(nonHospitalityExpenses, deal.expenseCap)
+        : nonHospitalityExpenses;
+
+    const cappedHospitality =
+      deal.hospitalityCap != null
+        ? Math.min(hospitalityExpenses, deal.hospitalityCap)
+        : hospitalityExpenses;
+
+    const totalCappedExpenses = cappedNonHospitality + cappedHospitality;
+    const netAfterExpenses = netBoxOffice - totalCappedExpenses;
+    const percentagePayout = netAfterExpenses * deal.percentage;
+    const guarantee = deal.guaranteeAmount;
+    const percentageWins = percentagePayout > guarantee;
+    const basePayout = percentageWins ? percentagePayout : guarantee;
+
+    const bonusResult = applyBonuses(parseBonuses(deal), {
+      gross: grossBoxOffice,
+      tickets,
+      capacity: venueCapacity,
+    });
+
+    const steps = [
+      {
+        label: "Gross box office",
+        value: grossBoxOffice,
+      },
+      {
+        label: "− Ticket platform fees",
+        value: -totalFees,
+        note: "Deducted from gross before percentage is applied.",
+      },
+      {
+        label: "= Net after fees",
+        value: netBoxOffice,
+      },
+      {
+        label: `− Expenses (non-hospitality)`,
+        value: -cappedNonHospitality,
+        note:
+          deal.expenseCap != null && nonHospitalityExpenses > deal.expenseCap
+            ? `Actual $${nonHospitalityExpenses.toFixed(2)} — capped at $${deal.expenseCap.toFixed(2)}`
+            : `Actual $${nonHospitalityExpenses.toFixed(2)} — within cap`,
+      },
+      {
+        label: `− Hospitality`,
+        value: -cappedHospitality,
+        note:
+          deal.hospitalityCap != null && hospitalityExpenses > deal.hospitalityCap
+            ? `Actual $${hospitalityExpenses.toFixed(2)} — capped at $${deal.hospitalityCap.toFixed(2)}`
+            : `Actual $${hospitalityExpenses.toFixed(2)} — within cap`,
+      },
+      {
+        label: "= Net after expenses",
+        value: netAfterExpenses,
+      },
+      {
+        label: `${(deal.percentage * 100).toFixed(0)}% of net`,
+        value: percentagePayout,
+      },
+      {
+        label: percentageWins
+          ? `✓ Percentage wins vs guarantee`
+          : `✓ Guarantee wins vs percentage`,
+        value: basePayout,
+        note: percentageWins
+          ? `$${percentagePayout.toFixed(2)} > $${guarantee.toFixed(2)} guarantee`
+          : `$${guarantee.toFixed(2)} guarantee > $${percentagePayout.toFixed(2)} percentage`,
+      },
+      ...bonusResult.applied.map((b) => ({
+        label: b.label,
+        value: b.amount,
+        note: b.reason,
+      })),
+    ];
+
+    return {
+      supported: true,
+      grossBoxOffice,
+      netBoxOffice,
+      totalExpenses: totalCappedExpenses,
+      totalToArtist: basePayout + bonusResult.totalApplied,
+      steps,
+      finalFormula: percentageWins
+        ? `${(deal.percentage * 100).toFixed(0)}% of net $${netAfterExpenses.toFixed(2)} = $${percentagePayout.toFixed(2)} (beats $${guarantee.toFixed(2)} guarantee)`
+        : `Guarantee $${guarantee.toFixed(2)} (beats ${(deal.percentage * 100).toFixed(0)}% of net $${percentagePayout.toFixed(2)})`,
+      bonusesApplied: bonusResult.applied,
+      bonusesNotTriggered: bonusResult.notTriggered,
+    };
+  }
   // ---------- everything else: not supported ----------
   const friendlyName: Record<Deal["dealType"], string> = {
     flat: "Flat guarantee",
