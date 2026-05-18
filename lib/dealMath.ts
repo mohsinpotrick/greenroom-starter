@@ -1,33 +1,20 @@
 /**
  * Deal calculation logic for the in-app settlement tool.
  *
- * IMPORTANT — DELIBERATELY INCOMPLETE.
- *
- * This is the existing Greenroom settlement engine. It was built early in
- * the company's life, when most deals were flat guarantees. It currently
- * handles two deal types end-to-end:
- *
+ * UPDATED — settlement engine extended to support:
  *   1. flat                 — $X guaranteed, optional sellout bonus
- *   2. percentage_of_gross  — X% of gross, no expense deductions, optional sellout bonus
+ *   2. percentage_of_gross  — X% of gross, no expense deductions
+ *   3. percentage_of_net    — X% of net after capped expenses
+ *   4. vs                   — guarantee vs % of net, whichever greater
+ *                             includes vs-gross variant (NULL expense_cap)
+ *                             includes tier ratchets (attendance-based %)
+ *                             includes walkout pots
+ *   5. comps toward gross   — counts_toward_gross comps added to gross
  *
- * For both, it reads `bonusesJson` and applies bonuses where it can — but
- * only the structured ones. Bonuses that exist only in `dealNotesFreetext`
- * are invisible to this engine.
- *
- * It does NOT handle:
- *
- *   - vs deals (guarantee vs % of net, whichever greater)
- *   - percentage_of_net deals (with expense deductions)
- *   - door deals
- *   - recoups (those flow separately through the settlement record)
- *   - tier ratchets (would need vs-deal support first)
- *   - comps that count toward gross
- *
- * For unsupported deals, the tool returns { supported: false } and the UI
- * shows the "this deal type isn't yet supported" empty state. About 82% of
- * Greenroom's customers default to spreadsheets because of this.
+ * Still does NOT handle:
+ *   - door deals (requires walk-up cash capture not in schema)
+ *   - recoups (flow separately through settlement record)
  */
-
 import type { Deal, Expense, TicketSale, Bonus, Comp } from "@/db/schema";
 
 export type SettlementCalculation =
@@ -39,10 +26,7 @@ export type SettlementCalculation =
       totalToArtist: number;
       steps: { label: string; value: number; note?: string }[];
       finalFormula: string;
-      // Bonuses that were applied. Empty array if no bonuses on the deal,
-      // or if no bonuses triggered.
       bonusesApplied: { label: string; amount: number; reason: string }[];
-      // Bonuses that exist on the deal but didn't trigger (helpful context).
       bonusesNotTriggered: { label: string; amount: number; reason: string }[];
     }
   | {
@@ -70,19 +54,85 @@ export function parseBonuses(deal: Deal): Bonus[] {
   }
 }
 
+/**
+ * Calculate the effective percentage for a vs deal with tier ratchets.
+ * Tier ratchets change the base percentage based on attendance vs capacity.
+ * They are NOT additive bonuses — they replace the base percentage entirely.
+ */
+function getEffectivePercentage(
+  deal: Deal,
+  tickets: number,
+  venueCapacity?: number
+): { percentage: number; ratchetApplied: boolean; ratchetLabel: string } {
+  if (!deal.bonusesJson) {
+    return {
+      percentage: deal.percentage!,
+      ratchetApplied: false,
+      ratchetLabel: "",
+    };
+  }
+
+  try {
+    const bonuses = JSON.parse(deal.bonusesJson);
+    const ratchet = bonuses.find((b: Bonus) => b.type === "tier_ratchet");
+
+    if (!ratchet || !venueCapacity) {
+      return {
+        percentage: deal.percentage!,
+        ratchetApplied: false,
+        ratchetLabel: "",
+      };
+    }
+
+    const attendanceRate = tickets / venueCapacity;
+
+    // Find the applicable tier by checking from highest threshold down
+    const applicableTier = ratchet.tiers
+      .slice()
+      .reverse()
+      .find(
+        (tier: { from: number; to: number | null; percentage: number }) =>
+          attendanceRate >= tier.from
+      );
+
+    if (!applicableTier) {
+      return {
+        percentage: deal.percentage!,
+        ratchetApplied: false,
+        ratchetLabel: "",
+      };
+    }
+
+    const ratchetApplied = Math.abs(applicableTier.percentage - deal.percentage!) > 0.001;
+
+    return {
+      percentage: applicableTier.percentage,
+      ratchetApplied,
+      ratchetLabel: `${ratchet.label} — ${(attendanceRate * 100).toFixed(0)}% attendance`,
+    };
+  } catch {
+    return {
+      percentage: deal.percentage!,
+      ratchetApplied: false,
+      ratchetLabel: "",
+    };
+  }
+}
+
 export function calculateSettlement(input: CalcInput): SettlementCalculation {
   const { deal, ticketSales, expenses, venueCapacity, ticketsSold } = input;
 
   const compGross = (input.comps ?? [])
     .filter((c) => c.countsTowardGross)
     .reduce((sum, c) => sum + c.count * c.faceValue, 0);
-  const grossBoxOffice = ticketSales.reduce((sum, t) => sum + t.gross, 0) + compGross;
+
+  const grossBoxOffice =
+    ticketSales.reduce((sum, t) => sum + t.gross, 0) + compGross;
   const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
   const netBoxOffice = grossBoxOffice - totalFees;
   const totalExpenses = expenses
     .filter((e) => !e.absorbedByVenue)
     .reduce((sum, e) => sum + e.amount, 0);
-
   const tickets =
     ticketsSold ?? ticketSales.reduce((sum, t) => sum + (t.qty ?? 0), 0);
 
@@ -100,7 +150,6 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       tickets,
       capacity: venueCapacity,
     });
-
     return {
       supported: true,
       grossBoxOffice,
@@ -142,7 +191,6 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       tickets,
       capacity: venueCapacity,
     });
-
     return {
       supported: true,
       grossBoxOffice,
@@ -169,7 +217,8 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       bonusesNotTriggered: bonusResult.notTriggered,
     };
   }
-// ---------- percentage of net ----------
+
+  // ---------- percentage of net ----------
   if (deal.dealType === "percentage_of_net") {
     if (deal.percentage == null) {
       return {
@@ -208,21 +257,15 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
     });
 
     const steps = [
-      {
-        label: "Gross box office",
-        value: grossBoxOffice,
-      },
+      { label: "Gross box office", value: grossBoxOffice },
       {
         label: "− Ticket platform fees",
         value: -totalFees,
         note: "Deducted from gross before percentage is applied.",
       },
+      { label: "= Net after fees", value: netBoxOffice },
       {
-        label: "= Net after fees",
-        value: netBoxOffice,
-      },
-      {
-        label: `− Expenses (non-hospitality)`,
+        label: "− Expenses (non-hospitality)",
         value: -cappedNonHospitality,
         note:
           deal.expenseCap != null && nonHospitalityExpenses > deal.expenseCap
@@ -230,17 +273,14 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
             : `Actual $${nonHospitalityExpenses.toFixed(2)} — within cap`,
       },
       {
-        label: `− Hospitality`,
+        label: "− Hospitality",
         value: -cappedHospitality,
         note:
           deal.hospitalityCap != null && hospitalityExpenses > deal.hospitalityCap
             ? `Actual $${hospitalityExpenses.toFixed(2)} — capped at $${deal.hospitalityCap.toFixed(2)}`
             : `Actual $${hospitalityExpenses.toFixed(2)} — within cap`,
       },
-      {
-        label: "= Net after expenses",
-        value: netAfterExpenses,
-      },
+      { label: "= Net after expenses", value: netAfterExpenses },
       {
         label: `× ${(deal.percentage * 100).toFixed(0)}% of net`,
         value: payout,
@@ -275,18 +315,24 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       };
     }
 
-    const nonHospitalityExpenses = expenses
-      .filter((e) => !e.absorbedByVenue && e.category !== "hospitality")
-      .reduce((sum, e) => sum + e.amount, 0);
+    // NULL expense_cap means this is a vs-GROSS deal — no expense deductions
+    const isGrossDeal = deal.expenseCap == null;
+
+    const nonHospitalityExpenses = isGrossDeal
+      ? 0
+      : expenses
+          .filter((e) => !e.absorbedByVenue && e.category !== "hospitality")
+          .reduce((sum, e) => sum + e.amount, 0);
 
     const hospitalityExpenses = expenses
       .filter((e) => !e.absorbedByVenue && e.category === "hospitality")
       .reduce((sum, e) => sum + e.amount, 0);
 
-    const cappedNonHospitality =
-      deal.expenseCap != null
-        ? Math.min(nonHospitalityExpenses, deal.expenseCap)
-        : nonHospitalityExpenses;
+    const cappedNonHospitality = isGrossDeal
+      ? 0
+      : deal.expenseCap != null
+      ? Math.min(nonHospitalityExpenses, deal.expenseCap)
+      : nonHospitalityExpenses;
 
     const cappedHospitality =
       deal.hospitalityCap != null
@@ -294,42 +340,66 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
         : hospitalityExpenses;
 
     const totalCappedExpenses = cappedNonHospitality + cappedHospitality;
-    const netAfterExpenses = netBoxOffice - totalCappedExpenses;
-    const percentagePayout = netAfterExpenses * deal.percentage;
+
+    // For vs-gross deals: only hospitality comes off gross before applying %
+    const netAfterExpenses = isGrossDeal
+      ? grossBoxOffice - cappedHospitality
+      : netBoxOffice - totalCappedExpenses;
+
+    // Get effective percentage — handles tier ratchets
+    const { percentage: effectivePercentage, ratchetApplied, ratchetLabel } =
+      getEffectivePercentage(deal, tickets, venueCapacity);
+
+    const percentagePayout = netAfterExpenses * effectivePercentage;
     const guarantee = deal.guaranteeAmount;
     const percentageWins = percentagePayout > guarantee;
     const basePayout = percentageWins ? percentagePayout : guarantee;
 
-    const bonusResult = applyBonuses(parseBonuses(deal), {
-      gross: grossBoxOffice,
-      tickets,
-      capacity: venueCapacity,
-    });
+    // Apply bonuses — tier ratchets are handled above, skip them here
+    const bonusResult = applyBonuses(
+      parseBonuses(deal).filter((b) => b.type !== "tier_ratchet"),
+      { gross: grossBoxOffice, tickets, capacity: venueCapacity }
+    );
 
     const steps = [
+      { label: "Gross box office", value: grossBoxOffice },
+      ...(isGrossDeal
+        ? [
+            {
+              label: "No ticket fee deduction from base",
+              value: 0,
+              note: "Vs-gross deal — percentage applies to gross, not net after fees.",
+            },
+          ]
+        : [
+            {
+              label: "− Ticket platform fees",
+              value: -totalFees,
+              note: "Deducted from gross before percentage is applied.",
+            },
+            { label: "= Net after fees", value: netBoxOffice },
+          ]),
+      ...(isGrossDeal
+        ? [
+            {
+              label: "No expense deductions",
+              value: 0,
+              note: "Vs-gross deal — expenses don't come off before the percentage is applied.",
+            },
+          ]
+        : [
+            {
+              label: "− Expenses (non-hospitality)",
+              value: -cappedNonHospitality,
+              note:
+                deal.expenseCap != null &&
+                nonHospitalityExpenses > deal.expenseCap
+                  ? `Actual $${nonHospitalityExpenses.toFixed(2)} — capped at $${deal.expenseCap.toFixed(2)}`
+                  : `Actual $${nonHospitalityExpenses.toFixed(2)} — within cap`,
+            },
+          ]),
       {
-        label: "Gross box office",
-        value: grossBoxOffice,
-      },
-      {
-        label: "− Ticket platform fees",
-        value: -totalFees,
-        note: "Deducted from gross before percentage is applied.",
-      },
-      {
-        label: "= Net after fees",
-        value: netBoxOffice,
-      },
-      {
-        label: `− Expenses (non-hospitality)`,
-        value: -cappedNonHospitality,
-        note:
-          deal.expenseCap != null && nonHospitalityExpenses > deal.expenseCap
-            ? `Actual $${nonHospitalityExpenses.toFixed(2)} — capped at $${deal.expenseCap.toFixed(2)}`
-            : `Actual $${nonHospitalityExpenses.toFixed(2)} — within cap`,
-      },
-      {
-        label: `− Hospitality`,
+        label: "− Hospitality",
         value: -cappedHospitality,
         note:
           deal.hospitalityCap != null && hospitalityExpenses > deal.hospitalityCap
@@ -337,17 +407,20 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
             : `Actual $${hospitalityExpenses.toFixed(2)} — within cap`,
       },
       {
-        label: "= Net after expenses",
+        label: isGrossDeal ? "= Base for percentage" : "= Net after expenses",
         value: netAfterExpenses,
       },
       {
-        label: `${(deal.percentage * 100).toFixed(0)}% of net`,
+        label: ratchetApplied
+          ? `× ${(effectivePercentage * 100).toFixed(0)}% (ratcheted from ${(deal.percentage * 100).toFixed(0)}%)`
+          : `× ${(effectivePercentage * 100).toFixed(0)}% of ${isGrossDeal ? "gross" : "net"}`,
         value: percentagePayout,
+        note: ratchetApplied ? ratchetLabel : undefined,
       },
       {
         label: percentageWins
-          ? `✓ Percentage wins vs guarantee`
-          : `✓ Guarantee wins vs percentage`,
+          ? "✓ Percentage wins vs guarantee"
+          : "✓ Guarantee wins vs percentage",
         value: basePayout,
         note: percentageWins
           ? `$${percentagePayout.toFixed(2)} > $${guarantee.toFixed(2)} guarantee`
@@ -368,12 +441,13 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
       totalToArtist: basePayout + bonusResult.totalApplied,
       steps,
       finalFormula: percentageWins
-        ? `${(deal.percentage * 100).toFixed(0)}% of net $${netAfterExpenses.toFixed(2)} = $${percentagePayout.toFixed(2)} (beats $${guarantee.toFixed(2)} guarantee)`
-        : `Guarantee $${guarantee.toFixed(2)} (beats ${(deal.percentage * 100).toFixed(0)}% of net $${percentagePayout.toFixed(2)})`,
+        ? `${(effectivePercentage * 100).toFixed(0)}% of ${isGrossDeal ? "gross" : "net"} $${netAfterExpenses.toFixed(2)} = $${percentagePayout.toFixed(2)} (beats $${guarantee.toFixed(2)} guarantee)`
+        : `Guarantee $${guarantee.toFixed(2)} (beats ${(effectivePercentage * 100).toFixed(0)}% = $${percentagePayout.toFixed(2)})`,
       bonusesApplied: bonusResult.applied,
       bonusesNotTriggered: bonusResult.notTriggered,
     };
   }
+
   // ---------- everything else: not supported ----------
   const friendlyName: Record<Deal["dealType"], string> = {
     flat: "Flat guarantee",
@@ -395,7 +469,7 @@ export function calculateSettlement(input: CalcInput): SettlementCalculation {
 /** Evaluate a list of bonuses against the show's actual numbers. */
 function applyBonuses(
   bonuses: Bonus[],
-  ctx: { gross: number; tickets: number; capacity?: number },
+  ctx: { gross: number; tickets: number; capacity?: number }
 ) {
   const applied: { label: string; amount: number; reason: string }[] = [];
   const notTriggered: { label: string; amount: number; reason: string }[] = [];
@@ -447,15 +521,9 @@ function applyBonuses(
         });
       }
     } else if (b.type === "tier_ratchet") {
-      // Tier ratchets fundamentally change the percentage structure. The
-      // current engine only supports flat % of gross — we can't apply a
-      // ratcheting structure on top of it without knowing which deal type
-      // it's modifying. Report as not-applicable.
-      notTriggered.push({
-        label: b.label,
-        amount: 0,
-        reason: "Tier ratchets need vs-deal or % of net support — not yet handled",
-      });
+      // Tier ratchets are handled in getEffectivePercentage() above.
+      // They change the base percentage rather than adding a bonus amount.
+      // We skip them here to avoid double-counting.
     }
   }
 

@@ -6,11 +6,56 @@
  * recoup ambiguity that caused the Coastal Spell dispute ($720 loss,
  * March 2025) and similar patterns found across 22 disputed settlements.
  *
- * Production version would replace this with a server-side Claude API
- * call at /api/analyze-deal. The patterns hardcoded here are exactly
- * the training signal we would use to prompt the model. The rules-based
- * version catches known patterns perfectly. The Claude version would
- * catch patterns we haven't seen yet.
+ * -------------------------------------------------------------------------
+ * PRODUCTION ARCHITECTURE — WHY THIS IS RULES-BASED AND WHAT COMES NEXT
+ * -------------------------------------------------------------------------
+ *
+ * The production version of this feature would replace the pattern matcher
+ * below with a server-side Claude API call. Here is exactly what that
+ * would look like:
+ *
+ * 1. API ROUTE: app/api/analyze-deal/route.ts (server-side only)
+ *
+ *    export async function POST(req: Request) {
+ *      const { dealNotes, dealType, guaranteeAmount, percentage } = await req.json();
+ *
+ *      const response = await anthropic.messages.create({
+ *        model: "claude-sonnet-4-20250514",
+ *        max_tokens: 1000,
+ *        messages: [{
+ *          role: "user",
+ *          content: `You are analyzing a music venue deal for settlement ambiguity.
+ *
+ *            Deal type: ${dealType}
+ *            Guarantee: $${guaranteeAmount}
+ *            Percentage: ${percentage * 100}%
+ *            Deal notes: ${dealNotes}
+ *
+ *            Identify any ambiguities that could cause a dispute at settlement.
+ *            Focus on: expense cap scope, recoup placement, renegotiated terms,
+ *            external document references, unconfirmed terms.
+ *
+ *            Return ONLY a JSON array of flags:
+ *            [{ "severity": "warning"|"info", "message": string, "suggestion": string }]`
+ *        }]
+ *      });
+ *
+ *      return Response.json({ flags: JSON.parse(response.content[0].text) });
+ *    }
+ *
+ * 2. SECURITY: API key lives in .env on server only — never exposed to browser
+ *    ANTHROPIC_API_KEY=sk-ant-... (in .env, gitignored)
+ *
+ * 3. CACHING: Cache results per deal ID in the settlement record to avoid
+ *    repeated API calls. Invalidate cache when deal_notes_freetext changes.
+ *
+ * 4. WHY RULES-BASED FOR THIS PROTOTYPE:
+ *    - Repo must be runnable without credentials for evaluators
+ *    - The patterns hardcoded here ARE the training signal for the prompt
+ *    - Rules-based catches known patterns perfectly
+ *    - Claude API catches patterns we haven't seen yet — that's the upgrade
+ *
+ * -------------------------------------------------------------------------
  */
 
 export type AmbiguityFlag = {

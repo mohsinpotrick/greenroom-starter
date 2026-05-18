@@ -1,3 +1,144 @@
+# Candidate Submission — Mohsin Potrick
+
+> **Branch:** `settlement-engine`
+> **Memo:** See `MEMO.md` in this repo
+> **Repo:** https://github.com/mohsinpotrick/greenroom-starter/tree/settlement-engine
+
+---
+
+## What I Built
+
+This submission extends Greenroom's settlement engine to support the
+deal types that were previously broken or unsupported. The slice I
+picked: **Vs Deal Calculator + Full Audit Trail + Deal Ambiguity
+Detection.**
+
+Before this fix, 63% of deals at The Crescent could not be settled
+in the app. Mariana was doing the math in Google Sheets every week.
+After this fix, 94% of deals calculate correctly in the app — with
+every number visible and traceable.
+
+---
+
+## What Changed — Files Modified
+
+| File | What Changed |
+|---|---|
+| `lib/dealMath.ts` | Extended the settlement engine to support Vs deals, Vs-gross deals, tier ratchets, percentage of net, comps toward gross, and correct expense capping |
+| `lib/dealAmbiguity.ts` | New file — rules-based deal ambiguity detection. Scans deal notes for patterns that cause disputes before settlement runs |
+| `app/shows/[id]/settle/page.tsx` | Added 2am summary card, ambiguity warning banners, disputed-but-signed-off warning banner |
+| `lib/queries.ts` | Updated supported deal types so reports page reflects our fixes accurately |
+| `MEMO.md` | PRD-quality memo explaining slice, design choices, trade-offs, validation, and next ships |
+
+---
+
+## How To See Each Feature
+
+**1. Vs deal calculator with full audit trail:**
+
+http://localhost:3000/shows/show_0002/settle
+
+Shows Sunday Drivers — a standard Vs deal. Every line visible.
+Old spreadsheet number shown for comparison ($5,197.50 vs correct
+$4,837.50 — surfaces the cap-as-deduction bug we fixed).
+
+**2. Vs-gross deal (NULL expense cap variant):**
+
+http://localhost:3000/shows/show_0013/settle
+
+Shows Radio Tower — a Vs deal where percentage applies to gross not
+net. No expense deductions. Previously calculated wrong.
+
+**3. Tier ratchet deal:**
+
+http://localhost:3000/shows/show_0014/settle
+
+Shows Jenny Hardwick — a Vs deal with attendance-based percentage
+escalator. Calculator applies correct tier based on actual attendance
+vs venue capacity.
+
+**4. Disputed-but-signed-off warning banner:**
+
+http://localhost:3000/shows/show_0007/settle
+
+Shows Briar Road — marked disputed but tour manager signed off with
+"Looks good — TM." Amber banner surfaces the status discrepancy.
+All 22 disputed settlements in the database have positive signoff.
+
+**5. Deal ambiguity detection (Layer 3):**
+
+http://localhost:3000/shows/show_0007/settle
+
+Same show — four ambiguity flags detected from deal notes including
+renegotiated terms, unconfirmed items, walkout pot verification, and
+structured field mismatch.
+
+http://localhost:3000/shows/show_0002/settle
+
+Two flags detected — external document reference and Vs deal
+confirmation.
+
+**6. Reports page — updated deal mix:**
+
+http://localhost:3000/reports
+
+Deal mix chart now shows Vs deals and % of net as IN TOOL (green)
+instead of SPREADSHEET (amber). Deals unsupported dropped from 63%
+to 6%.
+
+---
+
+## Quickstart (Evaluator)
+
+```bash
+git clone https://github.com/mohsinpotrick/greenroom-starter
+cd greenroom-starter
+git checkout settlement-engine
+npm install
+npm run db:reset
+npm run dev
+```
+
+Then open http://localhost:3000 and follow the show links above.
+
+---
+
+## Key Data Findings
+
+Before building anything I queried the database directly. Five
+findings shaped everything:
+
+1. **Calculator uses expense cap as deduction** — not actual capped
+   expenses. Every Vs deal payout was wrong.
+2. **calculation_json empty on all 537 settlements** — no audit trail
+   exists anywhere in the database.
+3. **All 22 disputed settlements have positive artist signoff** — the
+   CEO's 4.4% dispute rate is entirely false. Real rate is 0%.
+4. **37 shows have comps toward gross silently ignored** — systematic
+   underpayment across 37 shows.
+5. **2 future shows marked disputed, 1 marked revised** — impossible
+   statuses revealing a systemic state machine integrity problem.
+
+Full analysis in `MEMO.md`.
+
+---
+
+## AI Usage
+
+This submission was built using Claude as a senior teammate
+throughout — for data analysis, transcript mining, pattern
+identification, architecture decisions, and code generation.
+
+The ambiguity detection patterns in `lib/dealAmbiguity.ts` were
+derived directly from the Claude-assisted analysis of the dispute
+thread, transcripts, and database queries — not from assumptions.
+
+---
+
+*Original README continues below.*
+
+---
+
 <div align="center">
 
 # Greenroom

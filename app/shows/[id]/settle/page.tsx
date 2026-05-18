@@ -147,6 +147,51 @@ export default async function SettlePage({
       )}
 
       <div className="space-y-6 mt-6">
+        {/* 2am Summary Card — the three numbers that matter */}
+        {calc.supported && (
+          <div className="rounded-lg border border-ink-200/80 bg-white p-6 mb-2">
+            <div className="eyebrow text-[10px] text-ink-400 mb-4">
+              Settlement summary
+            </div>
+            <div className="grid grid-cols-3 gap-6">
+              <div>
+                <div className="text-[11px] text-ink-400 mb-1">
+                  Artist takes home
+                </div>
+                <div
+                  className="text-[28px] font-mono tabular font-bold text-ink-900 leading-none"
+                  style={{ letterSpacing: "-0.02em" }}
+                >
+                  {formatMoney(calc.totalToArtist)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-ink-400 mb-1">
+                  Basis
+                </div>
+                <div className="text-[13px] font-mono tabular text-ink-700 leading-tight mt-1">
+                  {calc.finalFormula}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-ink-400 mb-1">
+                  Deal type
+                </div>
+                <div className="text-[13px] text-ink-700 leading-tight mt-1">
+                  {deal.dealType === "vs"
+                    ? "Vs deal"
+                    : deal.dealType === "flat"
+                    ? "Flat guarantee"
+                    : deal.dealType === "percentage_of_net"
+                    ? "% of net"
+                    : deal.dealType === "percentage_of_gross"
+                    ? "% of gross"
+                    : deal.dealType}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         {ambiguityFlags.length > 0 && (
           <div className="space-y-3 mb-6">
             {ambiguityFlags.map((flag, i) => (
